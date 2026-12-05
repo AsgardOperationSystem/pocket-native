@@ -453,6 +453,27 @@ pub fn read_touch(path: String, bottom: bool, pad: Arc<Mutex<Pad>>) {
                 (3, MT_TRACKING_ID) => down[slot] = value >= 0,
                 (3, MT_X) => at[slot].0 = value,
                 (3, MT_Y) => at[slot].1 = value,
+                (0, 0) if bottom && zakuro_gpu::second_window() && !zakuro_gpu::stacked() => {
+                    // the bottom panel shows the bottom screen in a window of
+                    // its own (a Wayland one under sway on the AYN Thor): its
+                    // fingers are that window's, across and down the screen
+                    // as it is fitted there, the panel the device's shape
+                    let part = |value: i32, range: Option<(i32, i32)>, flip: bool| {
+                        let (least, most) = range.unwrap_or((0, 1));
+                        let part = ((value - least) as f32 / (most - least + 1).max(1) as f32).clamp(0.0, 1.0);
+                        if flip { 1.0 - part } else { part }
+                    };
+                    let extent = |range: Option<(i32, i32)>| range.map_or(1.0, |(least, most)| (most - least + 1).max(1) as f32);
+                    let (width, height) = (extent(ranges[0]), extent(ranges[1]));
+                    let scale = (width / 320.0).min(height / 240.0);
+                    let (left, top) = ((width - 320.0 * scale) / 2.0, (height - 240.0 * scale) / 2.0);
+                    let finger = (0..down.len()).find(|&finger| down[finger]).map(|finger| {
+                        let (x, y) = (part(at[finger].0, ranges[0], flip_x) * width, part(at[finger].1, ranges[1], flip_y) * height);
+                        ((x - left) / (320.0 * scale), (y - top) / (240.0 * scale))
+                    });
+                    pad.lock().unwrap().second_touch = finger;
+                    was = down;
+                }
                 (0, 0) => {
                     let (width, height) = zakuro_gpu::layout_size();
                     let (top, tall) = match (zakuro_gpu::stacked(), bottom) {

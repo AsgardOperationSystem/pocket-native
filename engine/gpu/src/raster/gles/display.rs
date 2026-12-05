@@ -1975,7 +1975,12 @@ impl Egl {
                 let make_current: SdlMakeCurrent = sdl_function!(&window._sdl, "SDL_GL_MakeCurrent", SdlMakeCurrent);
                 let window_id: SdlGetWindowId = sdl_function!(&window._sdl, "SDL_GetWindowID", SdlGetWindowId);
                 window.peep_events = Some(sdl_function!(&window._sdl, "SDL_PeepEvents", SdlPeepEvents));
-                let second = create_window(c"Pocket Native Bottom".as_ptr(), SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 640, 480, SDL_WINDOW_OPENGL_FULLSCREEN);
+                // not asked full screen: asked while still on the game's
+                // output, a compositor gives it that output's full screen and
+                // takes it from the game's window; its own rules fill the
+                // other panel with it
+                const SDL_WINDOW_OPENGL: u32 = 0x0000_0002;
+                let second = create_window(c"Pocket Native Bottom".as_ptr(), SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 640, 480, SDL_WINDOW_OPENGL);
                 if second.is_null() {
                     log::warn!("{}", sdl_failure(get_error, "could not create the bottom screen's Wayland window"));
                 } else if make_current(second, window.context) != 0 {
