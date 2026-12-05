@@ -111,10 +111,18 @@ extern "C" fn menu_asked(_: libc::c_int) {
     MENU_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// SIGUSR1 opens and closes the menu.
+extern "C" fn quit_asked(_: libc::c_int) {
+    QUIT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// SIGUSR1 opens and closes the menu, and SIGTERM quits as the menu's Quit
+/// does, the settings saved.
 pub fn menu_on_signal() {
-    // SAFETY: the handler only stores to an atomic
-    unsafe { libc::signal(libc::SIGUSR1, menu_asked as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+    // SAFETY: the handlers only store to atomics
+    unsafe {
+        libc::signal(libc::SIGUSR1, menu_asked as extern "C" fn(libc::c_int) as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, quit_asked as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    }
 }
 
 /// whether the pad's FN, and L3 with R2, open the menu: not with

@@ -1886,6 +1886,13 @@ impl Egl {
             let delete_context: SdlDeleteContext = sdl_function!(&sdl, "SDL_GL_DeleteContext", SdlDeleteContext);
             let destroy_window: SdlDestroyWindow = sdl_function!(&sdl, "SDL_DestroyWindow", SdlDestroyWindow);
             let quit_subsystem: SdlQuit = sdl_function!(&sdl, "SDL_QuitSubSystem", SdlQuit);
+            // SDL2's video turns SIGINT and SIGTERM into SDL_QUIT events,
+            // which nothing here reads: a system's quit (SIGTERM) did nothing
+            // until it gave up and killed the game. The frontend's own
+            // handlers stay
+            type SdlSetHint = unsafe extern "C" fn(*const c_char, *const c_char) -> i32;
+            let set_hint: SdlSetHint = sdl_function!(&sdl, "SDL_SetHint", SdlSetHint);
+            set_hint(c"SDL_NO_SIGNAL_HANDLERS".as_ptr(), c"1".as_ptr());
             if init(SDL_INIT_VIDEO) != 0 {
                 return Err(sdl_failure(get_error, "SDL2 video initialization failed"));
             }
