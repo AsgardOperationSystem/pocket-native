@@ -102,6 +102,28 @@ static SHARED: std::sync::OnceLock<Arc<Mutex<Pad>>> = std::sync::OnceLock::new()
 /// saves the settings and ends it, as quitting from the menu does.
 pub static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// set by SIGUSR1: open the menu, or close it when it is open, as a tap of FN
+/// does. A system with a menu of its own on the pad's guide button (Asgard on
+/// the AYN Thor) opens this one from there.
+pub static MENU_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn menu_asked(_: libc::c_int) {
+    MENU_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// SIGUSR1 opens and closes the menu.
+pub fn menu_on_signal() {
+    // SAFETY: the handler only stores to an atomic
+    unsafe { libc::signal(libc::SIGUSR1, menu_asked as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+}
+
+/// whether the pad's FN, and L3 with R2, open the menu: not with
+/// ZAKURO_MENU_BUTTONS=0, for a system whose guide button is its own.
+pub fn menu_buttons() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZAKURO_MENU_BUTTONS").is_none_or(|value| value != "0"))
+}
+
 /// the pad for the program around the frontend to fill, the same one each
 /// call, which the frontend then reads in place of evdev.
 pub fn share() -> Arc<Mutex<Pad>> {

@@ -207,6 +207,7 @@ pub fn run(mut args: Vec<String>) {
     let read_ahead = readahead::ReadAhead::start(&path, &data, advanced.read_ahead);
     // the buttons from a program around the frontend, an Android activity's
     // events, or else from evdev
+    input::menu_on_signal();
     let pad = match input::shared() {
         Some(pad) => pad,
         None => {
@@ -315,6 +316,9 @@ pub fn run(mut args: Vec<String>) {
             pad.lifted.clear();
             (keys, pad.axes, fingers, pad.second_touch, pad.pad_used, pad.osh_pb, pad.motion)
         };
+        // a finger on a second Wayland window, where nothing around the
+        // frontend gives one
+        let second_touch = second_touch.or_else(zakuro_gpu::second_window_touch);
         layout::PAD_USED.store(pad_used, std::sync::atomic::Ordering::Relaxed);
         if input::QUIT.load(std::sync::atomic::Ordering::Relaxed) {
             log::info!("asked to quit");
@@ -378,6 +382,8 @@ pub fn run(mut args: Vec<String>) {
         fn_alone &= !tapped;
         // L3 and R2 together do the same, for handhelds with no FN
         let tapped = tapped || [L3, R2].iter().all(|key| keys.contains(key)) && ![L3, R2].iter().all(|key| held.contains(key));
+        // ZAKURO_MENU_BUTTONS=0 leaves the menu to SIGUSR1 alone
+        let tapped = tapped && input::menu_buttons() || input::MENU_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed);
 
         if let Some(open) = typing.as_mut() {
             // a finger in the keyboard's pixels, over the bottom screen
@@ -492,8 +498,8 @@ pub fn run(mut args: Vec<String>) {
         }
 
         // L3 stands in for FN on handhelds with no FN
-        let hotkey = keys.contains(&FN) || keys.contains(&L3);
-        if input::exit_combo(&keys, start, osh_pb) {
+        let hotkey = input::menu_buttons() && (keys.contains(&FN) || keys.contains(&L3));
+        if input::menu_buttons() && input::exit_combo(&keys, start, osh_pb) {
             break;
         }
         if l2 {

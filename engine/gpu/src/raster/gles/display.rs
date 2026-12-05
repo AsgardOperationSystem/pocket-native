@@ -166,6 +166,19 @@ pub fn stacked() -> bool {
 /// may go away.
 pub(super) static SECOND_WINDOW: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 pub(super) static SECOND_IN_USE: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+/// the EGL surface SDL2 made for a second Wayland window (ZAKURO_WAYLAND_BOTTOM),
+/// drawn into as it is rather than one made on the window, and never
+/// destroyed here: SDL2 owns it. Null for none.
+pub(super) static SECOND_SDL_SURFACE: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+/// a finger on the second Wayland window, across and down the screen it
+/// shows as fitted there, or None.
+static SECOND_FINGER: std::sync::Mutex<Option<(f32, f32)>> = std::sync::Mutex::new(None);
+
+/// a finger on the second Wayland window's screen, across and down it from 0
+/// to 1, as the Android app's SecondScreen gives one.
+pub fn second_window_touch() -> Option<(f32, f32)> {
+    *SECOND_FINGER.lock().unwrap()
+}
 /// whether the second window shows the top screen rather than the bottom.
 pub(super) static SECOND_SHOWS_TOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// whether the second window's screen is stretched over all of it.
@@ -940,18 +953,39 @@ pub(super) fn panel_turn(width: i32, height: i32) -> Option<i32> {
 pub(super) fn second_surface(panel: &mut Panel) -> Option<(egl::types::EGLSurface, (i32, i32))> {
     let wanted = SECOND_WINDOW.load(std::sync::atomic::Ordering::Acquire);
     let egl = panel.egl;
+    let borrowed = SECOND_SDL_SURFACE.load(std::sync::atomic::Ordering::Acquire);
     if panel.second.is_some_and(|(_, window, _)| window != wanted) {
         let (surface, ..) = panel.second.take().unwrap();
-        // SAFETY: a surface this made on the display, not current
-        unsafe { egl.egl.DestroySurface(egl.display, surface) };
+        // SAFETY: a surface this made on the display, not current; SDL2's
+        // own is left to it
+        if surface as *mut c_void != borrowed {
+            unsafe { egl.egl.DestroySurface(egl.display, surface) };
+        }
         SECOND_IN_USE.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
         log::info!("the second window went");
+    }
+    // a second Wayland window resizes as the compositor fits it to its panel
+    if let Some((surface, _, size)) = panel.second.as_mut().filter(|(surface, ..)| *surface as *mut c_void == borrowed) {
+        let (mut width, mut height) = (0, 0);
+        // SAFETY: SDL2's surface, alive while its window is
+        unsafe {
+            egl.egl.QuerySurface(egl.display, *surface, egl::WIDTH as i32, &mut width);
+            egl.egl.QuerySurface(egl.display, *surface, egl::HEIGHT as i32, &mut height);
+        }
+        if width > 0 && height > 0 && (width, height) != *size {
+            log::info!("the second window is {width}x{height} now");
+            *size = (width, height);
+        }
     }
     if panel.second.is_none() && !wanted.is_null() {
         // SAFETY: a window set_second_window keeps valid until it takes it
         // back, on the display and config the panel's context has
         unsafe {
-            let surface = egl.egl.CreateWindowSurface(egl.display, egl.config, wanted as glutin_egl_sys::EGLNativeWindowType, std::ptr::null());
+            let surface = if borrowed.is_null() {
+                egl.egl.CreateWindowSurface(egl.display, egl.config, wanted as glutin_egl_sys::EGLNativeWindowType, std::ptr::null())
+            } else {
+                borrowed as egl::types::EGLSurface
+            };
             if surface.is_null() {
                 log::warn!("could not make a surface on the second window, 0x{:X}", egl.egl.GetError());
                 return None;
@@ -1345,6 +1379,12 @@ pub(super) struct WaylandWindow {
     delete_context: unsafe extern "C" fn(*mut c_void),
     destroy_window: unsafe extern "C" fn(*mut c_void),
     quit_subsystem: unsafe extern "C" fn(u32),
+    /// a second window for the bottom screen by itself (ZAKURO_WAYLAND_BOTTOM),
+    /// null for none, its SDL window id, and SDL_PeepEvents to take its
+    /// fingers from the queue.
+    second: *mut c_void,
+    second_id: u32,
+    peep_events: Option<unsafe extern "C" fn(*mut u8, i32, i32, u32, u32) -> i32>,
 }
 
 impl WaylandWindow {
@@ -1358,6 +1398,46 @@ impl WaylandWindow {
         if width > 0 && height > 0 {
             self.size = (width, height);
         }
+        self.second_fingers();
+    }
+
+    /// the fingers the compositor gave the second window, as SDL2 has them
+    /// across and down it from 0 to 1, fitted to the screen it shows as the
+    /// renderer fits it: the 3DS's bottom screen, 320x240, in the middle.
+    fn second_fingers(&mut self) {
+        const SDL_GETEVENT: i32 = 2;
+        const SDL_FINGERDOWN: u32 = 0x700;
+        const SDL_FINGERUP: u32 = 0x701;
+        const SDL_FINGERMOTION: u32 = 0x702;
+        let Some(peep) = self.peep_events.filter(|_| !self.second.is_null()) else { return };
+        let (mut width, mut height) = (0, 0);
+        // SAFETY: the second window lives as long as self
+        unsafe { (self.get_window_size)(self.second, &mut width, &mut height) };
+        let (width, height) = (width.max(1) as f32, height.max(1) as f32);
+        // SDL_Event is 56 bytes; an SDL_TouchFingerEvent's type at 0, x and y
+        // at 24 and 28, its window's id at 44
+        let mut events = [0u8; 56 * 16];
+        loop {
+            // SAFETY: room for 16 events, as said
+            let count = unsafe { peep(events.as_mut_ptr(), 16, SDL_GETEVENT, SDL_FINGERDOWN, SDL_FINGERMOTION) };
+            if count <= 0 {
+                break;
+            }
+            for event in events.chunks(56).take(count as usize) {
+                let word = |at: usize| u32::from_ne_bytes(event[at..at + 4].try_into().unwrap());
+                if word(44) != self.second_id {
+                    continue;
+                }
+                let (x, y) = (f32::from_bits(word(24)) * width, f32::from_bits(word(28)) * height);
+                let scale = (width / 320.0).min(height / 240.0);
+                let (left, top) = ((width - 320.0 * scale) / 2.0, (height - 240.0 * scale) / 2.0);
+                let at = ((x - left) / (320.0 * scale), (y - top) / (240.0 * scale));
+                *SECOND_FINGER.lock().unwrap() = match word(0) {
+                    SDL_FINGERUP => None,
+                    _ => Some(at),
+                };
+            }
+        }
     }
 }
 
@@ -1365,6 +1445,13 @@ impl Drop for WaylandWindow {
     fn drop(&mut self) {
         // SAFETY: these are the SDL objects created for this window.
         unsafe {
+            if !self.second.is_null() {
+                SECOND_SDL_SURFACE.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+                SECOND_WINDOW.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+                SECOND_IN_USE.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+                *SECOND_FINGER.lock().unwrap() = None;
+                (self.destroy_window)(self.second);
+            }
             if !self.context.is_null() {
                 (self.delete_context)(self.context);
             }
@@ -1813,6 +1900,9 @@ impl Egl {
                 delete_context,
                 destroy_window,
                 quit_subsystem,
+                second: std::ptr::null_mut(),
+                second_id: 0,
+                peep_events: None,
             };
             let driver = get_video_driver();
             if driver.is_null() || CStr::from_ptr(driver).to_bytes() != b"wayland" {
@@ -1872,6 +1962,44 @@ impl Egl {
                     loaded.GetConfigAttrib(display, config, 0x3028, &mut id) != 0 && id == config_id
                 })
                 .ok_or("could not find SDL2's Wayland EGL config")?;
+            // ZAKURO_WAYLAND_BOTTOM=1: the bottom screen in a window of its
+            // own, "Pocket Native Bottom", for the compositor to put on a
+            // dual-screen handheld's other panel (the AYN Thor's under sway).
+            // SDL2 makes it an EGL surface on the same display and config,
+            // which the renderer draws the screen into as Android's second
+            // window
+            if std::env::var_os("ZAKURO_WAYLAND_BOTTOM").is_some_and(|value| value != "0") {
+                type SdlMakeCurrent = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+                type SdlGetWindowId = unsafe extern "C" fn(*mut c_void) -> u32;
+                type SdlPeepEvents = unsafe extern "C" fn(*mut u8, i32, i32, u32, u32) -> i32;
+                let make_current: SdlMakeCurrent = sdl_function!(&window._sdl, "SDL_GL_MakeCurrent", SdlMakeCurrent);
+                let window_id: SdlGetWindowId = sdl_function!(&window._sdl, "SDL_GetWindowID", SdlGetWindowId);
+                window.peep_events = Some(sdl_function!(&window._sdl, "SDL_PeepEvents", SdlPeepEvents));
+                let second = create_window(c"Pocket Native Bottom".as_ptr(), SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 640, 480, SDL_WINDOW_OPENGL_FULLSCREEN);
+                if second.is_null() {
+                    log::warn!("{}", sdl_failure(get_error, "could not create the bottom screen's Wayland window"));
+                } else if make_current(second, window.context) != 0 {
+                    log::warn!("{}", sdl_failure(get_error, "could not draw in the bottom screen's Wayland window"));
+                    destroy_window(second);
+                } else {
+                    let bottom = loaded.GetCurrentSurface(0x3059);
+                    make_current(window.window, window.context);
+                    // the compositor fits it to its panel in a moment
+                    let until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                    let (mut width, mut height) = (640, 480);
+                    while (width, height) == (640, 480) && std::time::Instant::now() < until {
+                        pump_events();
+                        get_window_size(second, &mut width, &mut height);
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    window.second = second;
+                    window.second_id = window_id(second);
+                    SECOND_SDL_SURFACE.store(bottom as *mut c_void, std::sync::atomic::Ordering::Release);
+                    set_second_shows_top(false);
+                    SECOND_WINDOW.store(second, std::sync::atomic::Ordering::Release);
+                    log::info!("the bottom screen goes to a {width}x{height} Wayland window of its own");
+                }
+            }
             loaded.SwapInterval(display, 1);
             let gl = glow::Context::from_loader_function(|name| {
                 let direct = gles.as_ref().map_or(std::ptr::null(), |gles| symbol(gles, name));
