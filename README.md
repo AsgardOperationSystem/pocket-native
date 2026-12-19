@@ -1,3 +1,5 @@
+> **Archived on 2026-12-19.** This was Asgard OS's fork of whovian64/pocket-native. Asgard OS moved off GitHub, and this copy no longer gets updates; the original is https://github.com/whovian64/pocket-native.
+
 <p align="center"><img src="assets/logo/pocket-native.png" alt="" width="200"></p>
 
 # Pocket Native
